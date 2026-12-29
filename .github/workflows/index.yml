@@ -2,7 +2,7 @@ name: Каталог
 on:
   push:
     branches: [main]
-    paths: ["*/main.cpp", "*/icon.png", "*/photos/*", "tools/**"]
+    paths: ["utilities/**", "tools/**"]
   pull_request:
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ jobs:
   index:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: python3 tools/build_index.py
       - name: Сохранить список
         if: github.event_name != 'pull_request'

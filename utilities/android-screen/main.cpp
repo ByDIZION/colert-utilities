@@ -1,23 +1,24 @@
 /*colert
 id = "android-screen"
 name = "Трансляция экрана на PC (Android)"
-version = "1.1.1"
+version = "1.2.0"
 kind = "utility"
 summary = "Показывает экран телефона на компьютере и позволяет управлять им мышью и клавиатурой"
 author = "dizion"
 license = "GPL-3.0-or-later"
-homepage = "https://github.com/ByDIZION/colert-utilities/blob/main/android-screen/main.cpp"
-tags = ["телефон", "андроид", "трансляция", "экран", "зеркало", "scrcpy", "android", "phone", "mirror", "qr", "wi-fi", "miracast"]
+homepage = "https://github.com/ByDIZION/colert-utilities/blob/main/utilities/android-screen/main.cpp"
+tags = ["телефон", "андроид", "трансляция", "экран", "зеркало", "scrcpy", "android", "phone", "mirror", "qr", "wi-fi"]
 libs = ["winhttp", "bcrypt", "dwmapi", "gdi32", "comctl32", "uxtheme"]
 description = """
 Экран телефона открывается в отдельном окне, звук идёт на компьютер. Телефоном можно управлять мышью и клавиатурой, буфер обмена общий. Чтобы передать файл или установить APK, перетащите его в окно телефона.
 
-Подключить телефон можно тремя способами:
-• По QR-коду, без кабеля. Нужен Android 11 или новее.
+Подключить телефон можно двумя способами:
+• По QR-коду, без кабеля. Нужен Android 11 или новее. Экран откроется сразу после сканирования.
 • Кабелем. Подойдёт Android 5 или новее, для звука нужен Android 11.
-• Без отладки, как к беспроводному телевизору. Видна только картинка, управлять телефоном с компьютера нельзя.
 
 Утилита запоминает телефон: в следующий раз он подключится сам, без кода и кабеля. Приложения на телефоне и root не нужны.
+
+QR-код сканируйте не обычной камерой, а из раздела «Отладка по Wi-Fi» на телефоне. Камера примет его за чужую сеть Wi-Fi и отключит телефон от вашей.
 
 Для QR-кода и кабеля один раз включите на телефоне отладку:
 1. «Настройки», «О телефоне», семь раз нажмите на номер сборки. Появится раздел «Для разработчиков».
@@ -25,6 +26,24 @@ description = """
 На Xiaomi, Redmi и POCO для управления мышью включите ещё «Отладку по USB (Настройки безопасности)».
 
 При первом запуске скачивается движок [scrcpy](https://github.com/Genymobile/scrcpy) 5.2 (11 МБ, автор Romain Vimont, лицензия Apache 2.0).
+"""
+changes = """
+1.2.0 (29.12.2026)
+- После сканирования QR-кода экран открывается сам.
+- Телефон после QR-кода подключается быстрее.
+- На странице с кодом написано, чем его сканировать: обычная камера отключала телефон от Wi-Fi.
+- Убраны «Без отладки» и галочка «Открывать экран сразу».
+
+1.1.1 (29.12.2026)
+- Ссылка на движок в описании.
+
+1.1.0 (29.12.2026)
+- Подключение по QR-коду.
+- Утилита запоминает телефоны.
+- Новое название.
+
+1.0.0 (29.12.2026)
+- Первая версия.
 """
 */
 
@@ -35,7 +54,6 @@ description = """
 #include <uxtheme.h>
 #include <windowsx.h>
 #include <winhttp.h>
-#include <appmodel.h>
 
 #include <algorithm>
 #include <atomic>
@@ -73,7 +91,6 @@ struct Options {
     bool sound = true;
     bool dark = false;
     bool top = false;
-    bool open = false;
 };
 
 using Matrix = std::vector<std::vector<bool>>;  // true: чёрный модуль QR-кода
@@ -92,8 +109,9 @@ bool g_ready = false;
 Matrix g_qr;
 HANDLE g_qrProcess = nullptr;
 bool g_qrWanted = false;
-std::atomic<bool> g_autoOpen = false;
-std::vector<std::string> g_arrived;  // только что появились
+std::vector<std::string> g_arrived;  // экран этих телефонов пора открыть
+ULONGLONG g_openUntil = 0;           // после сканирования QR-кода ждём телефон до этого времени
+std::string g_openHw;                // какой именно, если adb это сообщил
 std::map<std::string, HANDLE> g_sessions;  // открытые окна телефонов
 
 // Очередь команд рабочего потока.
@@ -101,7 +119,7 @@ std::condition_variable g_wake;
 std::deque<std::function<void()>> g_tasks;
 bool g_quit = false;
 
-constexpr UINT WM_REFRESH = WM_APP + 1, WM_ARRIVED = WM_APP + 2, WM_PAIRED = WM_APP + 3;
+constexpr UINT WM_REFRESH = WM_APP + 1, WM_ARRIVED = WM_APP + 2, WM_PAIRED = WM_APP + 3, WM_SHOW = WM_APP + 4;
 
 std::wstring Wide(const std::string& s) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -485,13 +503,55 @@ void Poll() {
     }
     if (moved || changed) Say(now.empty() ? L"Жду телефон" : L"Готово");
     if (changed) Refresh();
-    if (!arrived.empty() && g_autoOpen) {
+    // Код только что отсканировали: показываем экран сами, как только телефон на связи.
+    bool show = false;
+    {
+        std::lock_guard lock(g_lock);
+        if (GetTickCount64() < g_openUntil) {
+            if (!g_openHw.empty() && now.contains(g_openHw)) {
+                g_arrived = { g_openHw };
+            } else {
+                g_arrived = arrived;
+            }
+            show = !g_arrived.empty();
+            if (show) g_openUntil = 0;
+        }
+    }
+    if (HWND w = g_window; w && show) PostMessageW(w, WM_ARRIVED, 0, 0);
+}
+
+// Адрес телефона из ответа «adb mdns services». Пусто, если телефон себя не объявил.
+std::wstring FindService(const std::string& services, const std::string& hw) {
+    constexpr std::string_view kType = "_adb-tls-connect._tcp";
+    for (size_t at = 0; at < services.size();) {
+        const size_t end = std::min(services.find('\n', at), services.size());
+        const std::string line = services.substr(at, end - at);
+        at = end + 1;
+        const size_t type = line.find(kType);
+        if (!line.starts_with("adb-" + hw + "-") || type == std::string::npos) continue;
+        std::string address = line.substr(type + kType.size());
+        const size_t from = address.find_first_not_of(". \t"), to = address.find_last_not_of(" \t\r");
+        if (from != std::string::npos) return Wide(address.substr(from, to - from + 1));
+    }
+    return {};
+}
+
+// Сразу после сканирования: не ждём, пока adb найдёт телефон сам.
+void ConnectPaired(const std::string& hw) {
+    std::string output;
+    for (int i = 0; i < 12 && !Quitting(); i++) {
+        Poll();
         {
             std::lock_guard lock(g_lock);
-            g_arrived.insert(g_arrived.end(), arrived.begin(), arrived.end());
+            if (g_openUntil == 0) return;  // нашёлся, экран уже открывается
         }
-        if (HWND w = g_window) PostMessageW(w, WM_ARRIVED, 0, 0);
+        if (!hw.empty()) {
+            Run(Adb(), { L"mdns", L"services" }, output, 5000);
+            if (const std::wstring address = FindService(output, hw); !address.empty()) Run(Adb(), { L"connect", address }, output, 6000);
+        }
+        Sleep(700);
     }
+    if (!Quitting()) Say(L"Телефон связан, но не отвечает. Проверьте, что он в той же сети Wi-Fi и отладка включена", true);
 }
 
 // Возвращает на связь знакомые телефоны. Отдельный поток: недоступный адрес отвечает долго.
@@ -514,13 +574,8 @@ void Reconnector() {
             if (!away || Forgotten(s.hw)) continue;
             // Связанные по QR-коду телефоны adb обычно находит сам, это запасной путь.
             if (services.empty()) Run(Adb(), { L"mdns", L"services" }, services, 5000);
-            const size_t at = services.find("adb-" + s.hw + "-");
-            const size_t type = at == std::string::npos ? at : services.find("_adb-tls-connect._tcp\t", at);
-            const size_t end = services.find('\n', at == std::string::npos ? 0 : at);
-            if (type != std::string::npos && type < end) {
-                std::string address = services.substr(type + 22, end - type - 22);
-                while (!address.empty() && isspace(static_cast<unsigned char>(address.back()))) address.pop_back();
-                Run(Adb(), { L"connect", Wide(address) }, output, 6000);
+            if (const std::wstring found = FindService(services, s.hw); !found.empty()) {
+                Run(Adb(), { L"connect", found }, output, 6000);
             } else if (!s.address.empty()) {
                 Run(Adb(), { L"connect", s.address }, output, 4000);
             }
@@ -634,8 +689,20 @@ void StartQr() {
             }
             if (code == 0) {
                 WritePrivateProfileStringW(L"forgotten", nullptr, nullptr, MemoryFile().c_str());
-                Say(L"Телефон связан, подключаюсь");
+                // Ответ вида «Successfully paired to 192.168.1.5:37123 [guid=adb-СЕРИЙНЫЙ-aBcDeF]».
+                std::string hw;
+                if (const size_t guid = output.find("guid=adb-"); guid != std::string::npos) {
+                    hw = output.substr(guid + 9, output.find(']', guid) - guid - 9);
+                    hw = hw.substr(0, hw.rfind('-'));
+                }
+                {
+                    std::lock_guard lock(g_lock);
+                    g_openHw = hw;
+                    g_openUntil = GetTickCount64() + 60000;
+                }
+                Say(L"Телефон связан, открываю экран");
                 if (HWND w = g_window) PostMessageW(w, WM_PAIRED, 0, 0);
+                Post([hw] { ConnectPaired(hw); });
                 return;
             }
             failures++;
@@ -647,20 +714,7 @@ void StartQr() {
     }).detach();
 }
 
-// ---------------------------------------------------------------- Без отладки
-
-// Приёмник Miracast есть в самой Windows, но его включают отдельно.
-bool OpenReceiver() {
-    UINT32 count = 0, length = 0;
-    const LONG found = GetPackagesByPackageFamily(L"Microsoft.PPIProjection_cw5n1h2txyewy", &count, nullptr, &length, nullptr);
-    if (found == ERROR_INSUFFICIENT_BUFFER && count > 0) {
-        const auto done = ShellExecuteW(nullptr, L"open", L"shell:AppsFolder\\Microsoft.PPIProjection_cw5n1h2txyewy!Microsoft.PPIProjection",
-                                        nullptr, nullptr, SW_SHOWNORMAL);
-        if (reinterpret_cast<INT_PTR>(done) > 32) return true;
-    }
-    ShellExecuteW(nullptr, L"open", L"ms-settings:project", nullptr, nullptr, SW_SHOWNORMAL);
-    return false;
-}
+// ---------------------------------------------------------------- Экран
 
 std::wstring LastError(const std::string& output) {
     std::wstring found;
@@ -838,10 +892,10 @@ constexpr COLORREF kGround = RGB(0x15, 0x18, 0x1C), kCard = RGB(0x1D, 0x21, 0x26
                    kLine = RGB(0x3A, 0x42, 0x4A), kText = RGB(0xED, 0xEE, 0xEA), kMuted = RGB(0x9D, 0xA5, 0xAC),
                    kAccent = RGB(0xF4, 0xA6, 0x3C), kOnAccent = RGB(0x1D, 0x14, 0x05), kGood = RGB(0x6C, 0xC7, 0x9A),
                    kBad = RGB(0xF0, 0x83, 0x77);
-constexpr int kWidth = 460, kHeight = 656;
+constexpr int kWidth = 460, kHeight = 628;
 
-enum Id { kList = 100, kOpen, kWifi, kQuality0, kQuality1, kQuality2, kSound, kDark, kTop, kAuto, kToQr, kToCode, kToCast, kAddress, kCode, kConnect, kCast, kBack };
-enum class Page { Main, Qr, Code, Cast };
+enum Id { kList = 100, kOpen, kWifi, kQuality0, kQuality1, kQuality2, kSound, kDark, kTop, kToQr, kToCode, kAddress, kCode, kConnect, kBack };
+enum class Page { Main, Qr, Code };
 
 struct Ui {
     int dpi = 96;
@@ -899,15 +953,14 @@ struct Place {
 };
 
 constexpr Place kPlaces[] = {
-    { kList, 24, 92, 412, 132, Page::Main },     { kOpen, 24, 236, 202, 38, Page::Main },
-    { kWifi, 234, 236, 202, 38, Page::Main },    { kQuality0, 24, 318, 132, 34, Page::Main },
+    { kList, 24, 92, 412, 132, Page::Main },      { kOpen, 24, 236, 202, 38, Page::Main },
+    { kWifi, 234, 236, 202, 38, Page::Main },     { kQuality0, 24, 318, 132, 34, Page::Main },
     { kQuality1, 164, 318, 132, 34, Page::Main }, { kQuality2, 304, 318, 132, 34, Page::Main },
-    { kSound, 24, 362, 412, 28, Page::Main },    { kDark, 24, 392, 412, 28, Page::Main },
-    { kTop, 24, 422, 412, 28, Page::Main },      { kAuto, 24, 452, 412, 28, Page::Main },
-    { kToQr, 24, 526, 412, 38, Page::Main },     { kToCode, 24, 572, 202, 34, Page::Main },
-    { kToCast, 234, 572, 202, 34, Page::Main },  { kAddress, 34, 285, 172, 20, Page::Code },
-    { kCode, 234, 285, 72, 20, Page::Code },     { kConnect, 324, 276, 112, 38, Page::Code },
-    { kCast, 24, 398, 412, 38, Page::Cast },     { kBack, 24, 598, 412, 34, Page::Qr },
+    { kSound, 24, 362, 412, 28, Page::Main },     { kDark, 24, 392, 412, 28, Page::Main },
+    { kTop, 24, 422, 412, 28, Page::Main },       { kToQr, 24, 496, 412, 38, Page::Main },
+    { kToCode, 24, 542, 412, 34, Page::Main },    { kAddress, 34, 285, 172, 20, Page::Code },
+    { kCode, 234, 285, 72, 20, Page::Code },      { kConnect, 324, 276, 112, 38, Page::Code },
+    { kBack, 24, 570, 412, 34, Page::Qr },
 };
 
 bool Shown(const Place& p) { return p.id == kBack ? g_ui.page != Page::Main : p.page == g_ui.page; }
@@ -990,13 +1043,16 @@ void Paragraph(HDC dc, const wchar_t* text, int y, int h, bool muted = true) {
 
 void PaintQr(HDC dc) {
     Text(dc, L"Подключить по QR-коду", Box(24, 92, 412, 24), g_ui.strong, kText, DT_LEFT | DT_SINGLELINE);
-    Paragraph(dc, L"1. Подключите телефон к той же сети Wi-Fi, что и компьютер.\n"
-                  L"2. На телефоне откройте «Для разработчиков», «Отладка по Wi-Fi» и включите её.\n"
-                  L"3. Нажмите «Подключить с помощью QR-кода» и наведите камеру.", 118, 120);
-    const RECT card = Box(100, 246, 260, 260);
+    Text(dc, L"Не сканируйте обычной камерой: телефон отключится от вашего Wi-Fi.", Box(24, 118, 412, 20), g_ui.small, kAccent,
+         DT_LEFT | DT_SINGLELINE);
+    Paragraph(dc, L"1. На телефоне: «Настройки», «Для разработчиков».\n"
+                  L"2. Нажмите на слова «Отладка по Wi-Fi» и включите её.\n"
+                  L"3. «Подключить с помощью QR-кода», наведите на код.\n"
+                  L"Экран откроется сам.", 142, 84);
+    const RECT card = Box(100, 236, 260, 260);
     if (g_ui.qr.empty()) {
         Round(dc, card, kCard, kCard);
-        Text(dc, g_ui.qrBroken ? L"Код не создался.\nВернитесь назад и попробуйте снова" : L"Готовлю код", Box(110, 350, 240, 60),
+        Text(dc, g_ui.qrBroken ? L"Код не создался.\nВернитесь назад и попробуйте снова" : L"Готовлю код", Box(110, 340, 240, 60),
              g_ui.text, kMuted, DT_CENTER | DT_WORDBREAK);
     } else {
         Round(dc, card, RGB(255, 255, 255), RGB(255, 255, 255));
@@ -1012,8 +1068,8 @@ void PaintQr(HDC dc) {
                 }
         DeleteObject(black);
     }
-    Text(dc, L"Код нужен один раз, потом телефон подключается сам. Если Windows спросит, можно ли adb работать в сети, разрешите.",
-         Box(24, 520, 412, 60), g_ui.small, kMuted, DT_LEFT | DT_WORDBREAK);
+    Text(dc, L"Телефон и компьютер должны быть в одной сети. Код нужен один раз, потом телефон подключается сам. Если Windows спросит, можно ли adb работать в сети, разрешите.",
+         Box(24, 506, 412, 56), g_ui.small, kMuted, DT_LEFT | DT_WORDBREAK);
 }
 
 void PaintCode(HDC dc) {
@@ -1027,19 +1083,6 @@ void PaintCode(HDC dc) {
     Round(dc, Box(224, 276, 92, 38), kCard, GetFocus() == Item(kCode) ? kAccent : kLine);
 }
 
-void PaintCast(HDC dc) {
-    Text(dc, L"Подключить без отладки", Box(24, 92, 412, 24), g_ui.strong, kText, DT_LEFT | DT_SINGLELINE);
-    Paragraph(dc, L"Телефон передаст картинку, как на беспроводной телевизор (Miracast). Управлять им с компьютера в этом режиме "
-                  L"нельзя: Android разрешает управление только через отладку.\n\n"
-                  L"1. Нажмите кнопку ниже. Если откроются настройки Windows, добавьте компонент «Беспроводной дисплей», "
-                  L"разрешите проецирование и нажмите её ещё раз.\n"
-                  L"2. Включите трансляцию на телефоне. Samsung: «Smart View», Xiaomi: «Трансляция», "
-                  L"Huawei и Honor: «Беспроводная проекция».\n"
-                  L"3. Выберите в списке этот компьютер.", 118, 270);
-    Text(dc, L"Работает только по Wi-Fi. У Google Pixel и некоторых других телефонов Miracast нет: для них подойдёт QR-код.",
-         Box(24, 448, 412, 40), g_ui.small, kMuted, DT_LEFT | DT_WORDBREAK);
-}
-
 void Paint(HDC dc) {
     RECT all;
     GetClientRect(g_window, &all);
@@ -1048,7 +1091,6 @@ void Paint(HDC dc) {
     Text(dc, g_ui.status, Box(24, 52, 412, 34), g_ui.small, g_ui.bad ? kBad : kMuted, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     if (g_ui.page == Page::Qr) return PaintQr(dc);
     if (g_ui.page == Page::Code) return PaintCode(dc);
-    if (g_ui.page == Page::Cast) return PaintCast(dc);
     if (g_ui.phones.empty()) {
         Round(dc, Box(24, 92, 412, 132), kCard, kCard);
         const wchar_t* help = L"Без кабеля: нажмите «Подключить по QR-коду» внизу.\n\n"
@@ -1057,8 +1099,8 @@ void Paint(HDC dc) {
         Text(dc, help, Box(40, 104, 380, 116), g_ui.text, kMuted, DT_LEFT | DT_WORDBREAK);
     }
     Text(dc, L"Качество", Box(24, 290, 412, 22), g_ui.strong, kText, DT_LEFT | DT_SINGLELINE);
-    Text(dc, L"Новый телефон", Box(24, 498, 412, 22), g_ui.strong, kText, DT_LEFT | DT_SINGLELINE);
-    Text(dc, L"Работает на движке scrcpy, автор Romain Vimont.", Box(24, 624, 412, 20), g_ui.small, kMuted, DT_LEFT | DT_SINGLELINE);
+    Text(dc, L"Новый телефон", Box(24, 468, 412, 22), g_ui.strong, kText, DT_LEFT | DT_SINGLELINE);
+    Text(dc, L"Работает на движке scrcpy, автор Romain Vimont.", Box(24, 594, 412, 20), g_ui.small, kMuted, DT_LEFT | DT_SINGLELINE);
 }
 
 void DrawPhone(const DRAWITEMSTRUCT& d) {
@@ -1082,7 +1124,7 @@ void DrawPhone(const DRAWITEMSTRUCT& d) {
 
 bool Checked(int id) {
     const Options& o = g_ui.options;
-    return id == kSound ? o.sound : id == kDark ? o.dark : id == kTop ? o.top : id == kAuto ? o.open : id == kQuality0 + o.quality;
+    return id == kSound ? o.sound : id == kDark ? o.dark : id == kTop ? o.top : id == kQuality0 + o.quality;
 }
 
 void DrawButton(const DRAWITEMSTRUCT& d) {
@@ -1093,7 +1135,7 @@ void DrawButton(const DRAWITEMSTRUCT& d) {
     const bool off = d.itemState & ODS_DISABLED, focus = (d.itemState & ODS_FOCUS) && !(d.itemState & ODS_NOFOCUSRECT),
                hot = g_ui.hot == d.hwndItem && !off;
     RECT r = d.rcItem;
-    if (id == kSound || id == kDark || id == kTop || id == kAuto) {
+    if (id == kSound || id == kDark || id == kTop) {
         const int side = S(18), top = (r.bottom - side) / 2;
         const RECT box = { 0, top, side, top + side };
         const bool on = Checked(id);
@@ -1110,7 +1152,7 @@ void DrawButton(const DRAWITEMSTRUCT& d) {
         r.left = side + S(10);
         return Text(d.hDC, text, r, g_ui.text, kText, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     }
-    const bool choice = id >= kQuality0 && id <= kQuality2, main = (id == kOpen || id == kConnect || id == kCast) && !off;
+    const bool choice = id >= kQuality0 && id <= kQuality2, main = (id == kOpen || id == kConnect) && !off;
     const bool on = choice && Checked(id);
     const COLORREF fill = main ? kAccent : choice && !on ? kGround : kRaised;
     const COLORREF line = focus ? kText : on ? kAccent : hot ? kMuted : choice ? kLine : fill;
@@ -1141,13 +1183,11 @@ std::wstring EditText(int id) {
 
 void SaveOptions() {
     const Options& o = g_ui.options;
-    g_autoOpen = o.open;
     const std::wstring quality = std::to_wstring(o.quality);
     Remember(L"options", L"quality", quality.c_str());
     Remember(L"options", L"sound", o.sound ? L"1" : L"0");
     Remember(L"options", L"dark", o.dark ? L"1" : L"0");
     Remember(L"options", L"top", o.top ? L"1" : L"0");
-    Remember(L"options", L"open", o.open ? L"1" : L"0");
 }
 
 void LoadOptions() {
@@ -1157,7 +1197,6 @@ void LoadOptions() {
     o.sound = Recall(L"options", L"sound", L"1") == L"1";
     o.dark = Recall(L"options", L"dark") == L"1";
     o.top = Recall(L"options", L"top") == L"1";
-    g_autoOpen = o.open = Recall(L"options", L"open") == L"1";
 }
 
 void OpenSelected() {
@@ -1185,22 +1224,17 @@ void Command(int id, int code) {
             return;
         case kToQr: return Go(Page::Qr);
         case kToCode: return Go(Page::Code);
-        case kToCast: return Go(Page::Cast);
         case kBack: return Go(Page::Main);
-        case kCast:
-            Say(OpenReceiver() ? L"Приёмник открыт. Включите трансляцию на телефоне" : L"Добавьте «Беспроводной дисплей» в настройках Windows");
-            return;
         case kConnect: return Post([a = EditText(kAddress), c = EditText(kCode)] { ConnectAddress(a, c); });
         case kSound: o.sound = !o.sound; break;
         case kDark: o.dark = !o.dark; break;
         case kTop: o.top = !o.top; break;
-        case kAuto: o.open = !o.open; break;
         case kQuality0:
         case kQuality1:
         case kQuality2: o.quality = id - kQuality0; break;
     }
     SaveOptions();
-    for (int i = kQuality0; i <= kAuto; i++) InvalidateRect(Item(i), nullptr, FALSE);
+    for (int i = kQuality0; i <= kTop; i++) InvalidateRect(Item(i), nullptr, FALSE);
 }
 
 void Resize(HWND window) {
@@ -1232,6 +1266,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT m, WPARAM w, LPARAM l) {
                     Post([phone = p, options = g_ui.options] { OpenScreen(phone, options); });
             return 0;
         }
+        case WM_SHOW:
+            ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(window);
+            return 0;
         case WM_PAIRED:
             Go(Page::Main);
             return 0;
@@ -1304,14 +1342,11 @@ void CreateControls(HINSTANCE inst) {
     add(L"BUTTON", L"Звук телефона на компьютере", button, kSound);
     add(L"BUTTON", L"Погасить экран телефона", button, kDark);
     add(L"BUTTON", L"Держать окно телефона поверх других", button, kTop);
-    add(L"BUTTON", L"Открывать экран сразу, как телефон подключится", button, kAuto);
     add(L"BUTTON", L"Подключить по QR-коду", button, kToQr);
     add(L"BUTTON", L"По коду из 6 цифр", button, kToCode);
-    add(L"BUTTON", L"Без отладки", button, kToCast);
     add(L"EDIT", L"", ES_AUTOHSCROLL, kAddress);
     SendMessageW(add(L"EDIT", L"", ES_AUTOHSCROLL | ES_NUMBER, kCode), EM_LIMITTEXT, 6, 0);
     add(L"BUTTON", L"Подключить", BS_OWNERDRAW, kConnect);
-    add(L"BUTTON", L"Открыть приёмник Windows", BS_OWNERDRAW, kCast);
     add(L"BUTTON", L"Назад", BS_OWNERDRAW, kBack);
 }
 
@@ -1377,6 +1412,11 @@ BOOL ColertStart() {
     WaitForSingleObject(started, 5000);
     CloseHandle(started);
     return g_window != nullptr;
+}
+
+// Кнопка «Показать окно» в Colert.
+extern "C" __declspec(dllexport) void ColertOpen() {
+    if (HWND w = g_window) PostMessageW(w, WM_SHOW, 0, 0);
 }
 
 void ColertStop() {

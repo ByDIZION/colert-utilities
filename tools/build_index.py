@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Собирает index.json из файлов */main.cpp. На GitHub запускается сам, вручную: python tools/build_index.py"""
+"""Собирает index.json из файлов utilities/*/main.cpp. На GitHub запускается сам, вручную: python tools/build_index.py"""
 import hashlib
 import json
 import pathlib
@@ -9,8 +9,9 @@ import tomllib
 
 KIND = "utility"  # этот репозиторий принимает только такие
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+FOLDER = ROOT / "utilities"
 REQUIRED = ["id", "name", "version", "kind", "summary", "author", "license"]
-OPTIONAL = {"description": "", "homepage": "", "tags": [], "libs": [], "icon": "", "photos": []}
+OPTIONAL = {"description": "", "homepage": "", "tags": [], "libs": [], "icon": "", "photos": [], "changes": ""}
 
 
 def photo(path):
@@ -59,6 +60,10 @@ def read(path):
     data = {**OPTIONAL, **data}
     del data["libs"]
     data["description"] = data["description"].strip()
+    data["changes"] = data["changes"].strip()
+    latest = data["changes"].split(None, 1)[:1]
+    if latest != [data["version"]]:
+        raise ValueError(f"допишите в начало поля changes, что нового в версии {data['version']}")
     data["sha256"] = hashlib.sha256(raw).hexdigest()
     # Файлы рядом с кодом важнее ссылок: для них известен хеш, и подменить их нельзя.
     data["icon_url"] = image(data["icon"]) if data["icon"] else ""
@@ -69,7 +74,7 @@ def read(path):
 
 
 items, failed = [], False
-for path in sorted(ROOT.glob("*/main.cpp")):
+for path in sorted(FOLDER.glob("*/main.cpp")):
     try:
         items.append(read(path))
     except ValueError as error:  # сюда входят ошибки TOML и кодировки
@@ -77,6 +82,6 @@ for path in sorted(ROOT.glob("*/main.cpp")):
         failed = True
 if failed:
     sys.exit("Каталог не обновлён: исправьте ошибки выше")
-text = json.dumps({"format": 1, "items": items}, ensure_ascii=False, indent=2) + "\n"
+text = json.dumps({"format": 2, "items": items}, ensure_ascii=False, indent=2) + "\n"
 (ROOT / "index.json").write_text(text, encoding="utf-8", newline="\n")
 print(f"В каталоге: {len(items)}")
