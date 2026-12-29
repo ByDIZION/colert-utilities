@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Собирает index.json из файлов */main.cpp. На GitHub запускается сам, вручную: python tools/build_index.py"""
+import hashlib
+import json
+import pathlib
+import re
+import sys
+import tomllib
+
+KIND = "utility"  # этот репозиторий принимает только такие
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+REQUIRED = ["id", "name", "version", "kind", "summary", "author", "license"]
+OPTIONAL = {"description": "", "homepage": "", "tags": [], "libs": []}
+
+
+def read(path):
+    raw = path.read_bytes()
+    text = raw.decode("utf-8-sig")
+    passport = re.match(r"\s*/\*colert(.*?)\*/", text, re.S)
+    if not passport:
+        raise ValueError("в начале нет паспорта /*colert ... */")
+    data = tomllib.loads(passport.group(1).replace("\r\n", "\n"))
+    missing = [k for k in REQUIRED if not data.get(k)]
+    extra = [k for k in data if k not in REQUIRED and k not in OPTIONAL]
+    if missing or extra:
+        raise ValueError(f"не хватает полей: {missing}, лишние поля: {extra}")
+    if data["id"] != path.parent.name:
+        raise ValueError(f"папка должна называться {data['id']}")
+    if data["kind"] != KIND:
+        raise ValueError(f"здесь может лежать только kind = \"{KIND}\"")
+    if "ColertStart" not in text or "ColertStop" not in text:
+        raise ValueError("нет функций ColertStart и ColertStop")
+    data["version"] += ".0" * (2 - data["version"].count("."))
+    if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", data["version"]):
+        raise ValueError("version должна быть вида 1.0.0")
+    data = {**OPTIONAL, **data}
+    del data["libs"]
+    data["description"] = data["description"].strip()
+    data["sha256"] = hashlib.sha256(raw).hexdigest()
+    data["icon"] = (path.parent / "icon.png").exists()
+    return data
+
+
+items, failed = [], False
+for path in sorted(ROOT.glob("*/main.cpp")):
+    try:
+        items.append(read(path))
+    except ValueError as error:  # сюда входят ошибки TOML и кодировки
+        print(f"{path.parent.name}: {error}", file=sys.stderr)
+        failed = True
+if failed:
+    sys.exit("Каталог не обновлён: исправьте ошибки выше")
+text = json.dumps({"format": 1, "items": items}, ensure_ascii=False, indent=2) + "\n"
+(ROOT / "index.json").write_text(text, encoding="utf-8", newline="\n")
+print(f"В каталоге: {len(items)}")
