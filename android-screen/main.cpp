@@ -1,7 +1,7 @@
 /*colert
 id = "android-screen"
 name = "Трансляция экрана на PC (Android)"
-version = "1.1.0"
+version = "1.1.1"
 kind = "utility"
 summary = "Показывает экран телефона на компьютере и позволяет управлять им мышью и клавиатурой"
 author = "dizion"
@@ -24,7 +24,7 @@ description = """
 2. Включите в нём «Отладку по Wi-Fi» для QR-кода или «Отладку по USB» для кабеля.
 На Xiaomi, Redmi и POCO для управления мышью включите ещё «Отладку по USB (Настройки безопасности)».
 
-При первом запуске скачивается движок scrcpy 5.2 (11 МБ, автор Romain Vimont, лицензия Apache 2.0).
+При первом запуске скачивается движок [scrcpy](https://github.com/Genymobile/scrcpy) 5.2 (11 МБ, автор Romain Vimont, лицензия Apache 2.0).
 """
 */
 

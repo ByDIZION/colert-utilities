@@ -10,7 +10,7 @@ import tomllib
 KIND = "utility"  # этот репозиторий принимает только такие
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REQUIRED = ["id", "name", "version", "kind", "summary", "author", "license"]
-OPTIONAL = {"description": "", "homepage": "", "tags": [], "libs": []}
+OPTIONAL = {"description": "", "homepage": "", "tags": [], "libs": [], "icon": "", "photos": []}
 
 
 def photo(path):
@@ -20,6 +20,20 @@ def photo(path):
     if len(raw) > 8 << 20:
         raise ValueError(f"снимок {path.name} больше 8 МБ")
     return {"file": path.name, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def image(url):
+    """Прямой адрес картинки. Те же правила, что в приложении: только GitHub и Imgur."""
+    page = re.fullmatch(r"https://(?:www\.)?github\.com/([^/]+)/([^/]+)/(?:blob|raw)/(.+)", url)
+    if page:
+        url = "https://raw.githubusercontent.com/" + "/".join(page.groups())
+    page = re.fullmatch(r"https://(?:www\.)?imgur\.com/(\w+)", url)
+    if page:
+        url = f"https://i.imgur.com/{page[1]}.png"
+    hosts = r"i\.imgur\.com|raw\.githubusercontent\.com|user-images\.githubusercontent\.com|github\.com/user-attachments/assets"
+    if not re.fullmatch(rf"https://(?:{hosts})/[\w./%~-]+", url):
+        raise ValueError(f"картинка {url}: нужна прямая ссылка на GitHub или Imgur")
+    return url
 
 
 def read(path):
@@ -46,8 +60,11 @@ def read(path):
     del data["libs"]
     data["description"] = data["description"].strip()
     data["sha256"] = hashlib.sha256(raw).hexdigest()
+    # Файлы рядом с кодом важнее ссылок: для них известен хеш, и подменить их нельзя.
+    data["icon_url"] = image(data["icon"]) if data["icon"] else ""
     data["icon"] = (path.parent / "icon.png").exists()
-    data["photos"] = [photo(p) for p in sorted((path.parent / "photos").glob("*"))]
+    links = [{"url": image(url)} for url in data["photos"]]
+    data["photos"] = [photo(p) for p in sorted((path.parent / "photos").glob("*"))] or links
     return data
 
 
