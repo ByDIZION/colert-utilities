@@ -13,6 +13,15 @@ REQUIRED = ["id", "name", "version", "kind", "summary", "author", "license"]
 OPTIONAL = {"description": "", "homepage": "", "tags": [], "libs": []}
 
 
+def photo(path):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(png|jpg|jpeg)", path.name):
+        raise ValueError(f"снимок {path.name}: нужен png или jpg, имя латиницей без пробелов")
+    raw = path.read_bytes()
+    if len(raw) > 8 << 20:
+        raise ValueError(f"снимок {path.name} больше 8 МБ")
+    return {"file": path.name, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def read(path):
     raw = path.read_bytes()
     text = raw.decode("utf-8-sig")
@@ -38,6 +47,7 @@ def read(path):
     data["description"] = data["description"].strip()
     data["sha256"] = hashlib.sha256(raw).hexdigest()
     data["icon"] = (path.parent / "icon.png").exists()
+    data["photos"] = [photo(p) for p in sorted((path.parent / "photos").glob("*"))]
     return data
 
 
